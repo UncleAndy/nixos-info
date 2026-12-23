@@ -67,9 +67,9 @@ fn run(dir: &Path, json_out: bool, limit: Option<usize>) -> Result<(), String> {
     for name in entries.iter().map(|e| e.input.clone()).collect::<Vec<_>>().into_iter().collect::<std::collections::BTreeSet<_>>() {
         let (Some(input), Some(locked_rev)) = (inputs.get(&name), locked.get(&name)) else { continue };
         let attrs: Vec<String> = entries.iter().filter(|e| e.input == name).map(|e| e.attr.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
-        locked_batches.insert(name.clone(), ev.batch(input, locked_rev, &attrs));
+        locked_batches.insert(name.clone(), ev.batch(input, locked_rev, "locked", &attrs));
         if let Some((_, _, Some(fresh_ref))) = input.github() {
-            if !fresh_ref.is_empty() { fresh_batches.insert(name, ev.batch(input, &fresh_ref, &attrs)); }
+            if !fresh_ref.is_empty() { fresh_batches.insert(name, ev.batch(input, &fresh_ref, "fresh", &attrs)); }
         }
     }
 
@@ -96,10 +96,33 @@ fn run(dir: &Path, json_out: bool, limit: Option<usize>) -> Result<(), String> {
 
     if json_out {
         print!("{}", rows_to_json(&rows));
+        for line in update_hints(&rows) { eprintln!("{line}"); }
     } else {
         print_table(&rows);
     }
     Ok(())
+}
+
+/// Commands to apply the updates found. `flake.lock` pins revisions per
+/// input, not per package, so the finest granularity is one input: updating
+/// an input updates every package taken from it. There is no command that
+/// updates a single package. Commands assume the standard config location
+/// (/etc/nixos) and are run from that directory.
+fn update_hints(rows: &[Row]) -> Vec<String> {
+    let mut out = vec![
+        String::new(),
+        "Update commands (run from /etc/nixos; they modify flake.lock and rebuild the system):".to_string(),
+        "  # all inputs: nix flake update && sudo nixos-rebuild switch".to_string(),
+    ];
+    let mut seen: Vec<&str> = Vec::new();
+    for r in rows {
+        if !matches!(r.status, Status::Updated | Status::Rebuilt) { continue; }
+        if seen.contains(&r.input.as_str()) { continue; }
+        seen.push(&r.input);
+        out.push(format!("  # {}: nix flake update {} && sudo nixos-rebuild switch", r.input, r.input));
+    }
+    out.push("  # Note: updating an input updates ALL packages from it — a single package cannot be updated alone.".to_string());
+    out
 }
 
 fn rows_to_json(rows: &[Row]) -> String {
@@ -151,4 +174,30 @@ fn print_table(rows: &[Row]) {
     let unknown = rows.iter().filter(|r| matches!(r.status, Status::Unknown)).count();
     let errors = rows.iter().filter(|r| matches!(r.status, Status::Error(_))).count();
     println!("\n{} entries: {} updated, {} rebuilt, {} current, {} unknown, {} errors", rows.len(), updated, rebuilt, current, unknown, errors);
+    for line in update_hints(rows) { println!("{line}"); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_hints_lists_only_changed_inputs() {
+        let mk = |input: &str, status: Status| Row {
+            file: String::new(), list: String::new(), input: input.into(), attr: "vim".into(),
+            locked_version: None, fresh_version: None, status,
+        };
+        let rows = vec![
+            mk("nixpkgs", Status::Updated),
+            mk("nixpkgs", Status::Rebuilt),
+            mk("nixpkgs-unstable", Status::Current),
+            mk("hermes-agent", Status::Unknown),
+        ];
+        let hints = update_hints(&rows);
+        assert!(hints.iter().any(|h| h.contains("nix flake update && sudo nixos-rebuild switch")));
+        assert_eq!(hints.iter().filter(|h| h.contains("nix flake update nixpkgs && sudo nixos-rebuild switch")).count(), 1);
+        assert!(!hints.iter().any(|h| h.contains("--flake")));
+        assert!(!hints.iter().any(|h| h.contains("nixpkgs-unstable")));
+        assert!(hints.iter().any(|h| h.contains("single package cannot be updated alone")));
+    }
 }

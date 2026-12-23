@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::Instant;
 
 use crate::json::{parse_json, Value};
 use crate::parse::Input;
@@ -67,26 +69,55 @@ fn attr_expr(input: &Input, attr: &str) -> String {
     }
 }
 
-fn eval_batch(input: &Input, rev_ref: &str, attrs: &[String], system: &str) -> BTreeMap<String, Result<Meta, String>> {
+fn eval_batch(input: &Input, rev_ref: &str, kind: &str, attrs: &[String], system: &str) -> BTreeMap<String, Result<Meta, String>> {
     let mut results: BTreeMap<String, Result<Meta, String>> = BTreeMap::new();
     let expr = batch_expr(input, rev_ref, attrs, system);
-    let run = Command::new("nix")
+    // stderr is inherited on purpose: on a cold cache `builtins.getFlake`
+    // downloads the flake source from the network, which can take minutes.
+    // Inheriting stderr shows nix's own progress live instead of hanging
+    // silently behind a captured pipe.
+    eprintln!(
+        "[nixos-info] {kind}: evaluating {} @ github:{}/{} ({} attrs) — fetching source/evaluating, no packages are built…",
+        input.name,
+        input.github().map(|(o, r, _)| format!("{o}/{r}")).unwrap_or_default(),
+        rev_ref,
+        attrs.len()
+    );
+    let started = Instant::now();
+    let mut child = match Command::new("nix")
         .args(["eval", "--impure", "--json", "--expr", &expr])
-        .output();
-    let out = match run {
-        Ok(o) if o.status.success() => o,
-        Ok(o) => {
-            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-            let msg = err.lines().next().unwrap_or("nix eval failed").to_string();
-            for a in attrs { results.insert(a.clone(), Err(msg.clone())); }
-            return results;
-        }
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+    {
+        Ok(c) => c,
         Err(e) => {
             for a in attrs { results.insert(a.clone(), Err(format!("spawn nix eval: {e}"))); }
             return results;
         }
     };
-    let v = match parse_json(&String::from_utf8_lossy(&out.stdout)) {
+    let mut stdout = String::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        let _ = pipe.read_to_string(&mut stdout);
+    }
+    let status = child.wait();
+    eprintln!(
+        "[nixos-info] {kind}: {} @ {} done in {:.1}s",
+        input.name, rev_ref, started.elapsed().as_secs_f64()
+    );
+    match status {
+        Ok(s) if s.success() => {}
+        Ok(_) => {
+            let msg = "nix eval failed".to_string();
+            for a in attrs { results.insert(a.clone(), Err(msg.clone())); }
+            return results;
+        }
+        Err(e) => {
+            for a in attrs { results.insert(a.clone(), Err(format!("wait nix eval: {e}"))); }
+            return results;
+        }
+    }
+    let v = match parse_json(&stdout) {
         Ok(v) => v,
         Err(e) => {
             for a in attrs { results.insert(a.clone(), Err(format!("bad eval JSON: {e}"))); }
@@ -116,10 +147,10 @@ impl Evaluator {
 
     /// Evaluate all `attrs` of `input` at `github:owner/repo/<rev_or_ref>`.
     /// One `nix eval` per (input, revision); repeated calls reuse the cache.
-    pub fn batch(&mut self, input: &Input, rev_ref: &str, attrs: &[String]) -> BTreeMap<String, Result<Meta, String>> {
+    pub fn batch(&mut self, input: &Input, rev_ref: &str, kind: &str, attrs: &[String]) -> BTreeMap<String, Result<Meta, String>> {
         let key = (input.name.clone(), rev_ref.to_string());
         if let Some(c) = self.cache.get(&key) { return c.clone(); }
-        let r = eval_batch(input, rev_ref, attrs, &self.system);
+        let r = eval_batch(input, rev_ref, kind, attrs, &self.system);
         self.cache.insert(key, r.clone());
         r
     }
